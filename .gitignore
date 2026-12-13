@@ -1,0 +1,34 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment & Secret files
+.env
+.env.*
+INTERCEPTOR_AUTH_TOKEN
+role_map.json
+endpoint.json
+*.pem
+*.key
+
+# IDE / Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Logs & Temporary files
+*.log
+*.tmp
+*.bak
+/tmp/
+build/
+dist/
+*.egg-info/
+
+# Ignore any local diff or scratch folders if added accidentally
+check diff/
+check diff 2/
