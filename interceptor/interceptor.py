@@ -30,7 +30,7 @@ app = Flask(__name__)
 # on Render set BRIDGE_URL / MCP_URL as service env vars. Until a reachable
 # bridge exists, /health answers and /v1 returns 502 (proof-of-concept boot).
 BRIDGE_URL = (os.getenv("BRIDGE_URL") or "").rstrip("/") or None
-MCP_URL = (os.getenv("MCP_URL") or "").rstrip("/") or None
+MCP_URL = (os.getenv("MCP_URL") or os.getenv("MCP_GATEWAY_URL") or "").rstrip("/") or None
 
 # Inbound auth: every /v1/* request must carry Authorization: Bearer <token>.
 # Fail closed: if INTERCEPTOR_AUTH_TOKEN is unset, /v1/* is refused outright.

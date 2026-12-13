@@ -4,18 +4,20 @@ WSGI entrypoint for Gunicorn deployments on Render.
 """
 
 import sys
+import importlib.util
 from pathlib import Path
 
 _dir = Path(__file__).resolve().parent
-sys.path.insert(0, str(_dir / "interceptor"))
-sys.path.insert(0, str(_dir))
+_target = _dir / "interceptor" / "interceptor.py"
 
-try:
-    from interceptor.interceptor import app
-except Exception:
-    from interceptor import app
-
-app = app
+if _target.exists():
+    spec = importlib.util.spec_from_file_location("interceptor_module", str(_target))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["interceptor_module"] = mod
+    spec.loader.exec_module(mod)
+    app = getattr(mod, "app")
+else:
+    raise RuntimeError(f"Could not find target application at {_target}")
 
 if __name__ == "__main__":
     app.run()
