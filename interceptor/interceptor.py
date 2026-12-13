@@ -1,293 +1,390 @@
 #!/usr/bin/env python3
 """
-MCP Interceptor - Advanced AI Gateway & Tool Protocol Proxy
-Routes chat completion requests to the local/remote bridge, intercepts
-text-based [MCP: tool_name {...}] blocks, executes them via the MCP gateway,
-and injects system execution policies.
+MCP Interceptor - Routes chat to bridge, injects tool schemas, and executes MCP tools.
 """
 
 import json
 import logging
-import os
 import re
+import os
 import sys
-import requests
+import hmac
+import hashlib
+import queue
+import time
+import uuid
 from pathlib import Path
-from flask import Flask, request, Response
+import requests
+from flask import Flask, request, Response, jsonify
 
-# Add parent directory to sys.path so synap_config can be imported if present
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# Script-folder path (repo root on Render); no parent traversal.
+_script_dir = Path(__file__).resolve().parent
+sys.path.insert(0, str(_script_dir))
 
-try:
-    import synap_config
-    DEFAULT_BRIDGE = synap_config.url("studio")
-    DEFAULT_MCP = synap_config.url("mcp_http")
-except Exception:
-    DEFAULT_BRIDGE = "http://127.0.0.1:11434"
-    DEFAULT_MCP = "http://127.0.0.1:11438"
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("Interceptor")
 
 app = Flask(__name__)
 
-# Configuration
-BRIDGE_URL = (os.getenv("BRIDGE_URL") or DEFAULT_BRIDGE).rstrip("/")
-MCP_URL = (os.getenv("MCP_URL") or DEFAULT_MCP).rstrip("/")
-MCP_API_KEY = os.getenv("MCP_API_KEY", "")
-ALLOWLIST_ENV = os.getenv("MCP_TOOL_ALLOWLIST", "")
-TOOL_ALLOWLIST = set(ALLOWLIST_ENV.split(",")) if ALLOWLIST_ENV else None
+# Endpoints come from the environment only. No mesh addresses in this repo:
+# on Render set BRIDGE_URL / MCP_URL as service env vars. Until a reachable
+# bridge exists, /health answers and /v1 returns 502 (proof-of-concept boot).
+BRIDGE_URL = (os.getenv("BRIDGE_URL") or "").rstrip("/") or None
+MCP_URL = (os.getenv("MCP_URL") or "").rstrip("/") or None
 
-SYSTEM_PROMPT = """EXECUTION POLICY & TOOL INSTRUCTIONS
+# Inbound auth: every /v1/* request must carry Authorization: Bearer <token>.
+# Fail closed: if INTERCEPTOR_AUTH_TOKEN is unset, /v1/* is refused outright.
+INTERCEPTOR_AUTH_TOKEN = os.getenv("INTERCEPTOR_AUTH_TOKEN") or ""
 
-You are connected to the Synap development bridge and MCP gateway.
+# Optional explicit tool allow-list (comma-separated). When set, only these
+# MCP actions may execute, regardless of registry availability.
+TOOL_ALLOWLIST = {t.strip() for t in os.getenv("MCP_TOOL_ALLOWLIST", "").split(",") if t.strip()}
 
-EXECUTION RULES:
-- For any task requiring system actions, file access, ADB, memory, or build operations, invoke the appropriate registered MCP tool immediately.
-- Never fabricate tool execution or success. Use returned results as factual evidence.
-- Keep responses concise. Avoid unnecessary preambles, play-by-play narration, or redundant explanations.
-- Preserve existing files and uncommitted work.
-- Never reset, clean, overwrite, commit, or push without explicit user authorization.
-- If a tool fails, report the exact error and stop rather than guessing.
-- Only invoke declared MCP tools. Do not invent tools.
 
-TEXT-BASED MCP PROTOCOL FORMAT:
-To invoke a tool, output EXACTLY:
+@app.before_request
+def require_inbound_auth():
+    if request.path == "/health":
+        return None
+    if not INTERCEPTOR_AUTH_TOKEN:
+        return {"error": "interceptor auth not configured"}, 503
+    header = request.headers.get("Authorization", "")
+    token = header[7:] if header.startswith("Bearer ") else ""
+    if not token or not hmac.compare_digest(token, INTERCEPTOR_AUTH_TOKEN):
+        return {"error": "unauthorized"}, 401
+    return None
+
+
+SYSTEM_PROMPT = """You are integrated with Android Studio on WINDOWS OS with DIRECT ACCESS to CORE development tools.
+
+⚠️ CRITICAL INSTRUCTION: When a user asks you to DO something (list devices, install APK, build, Access and make files, .PY, .KT, .DLL, .XML,  etc.), you MUST use the MCP tool format and tools by intelliJ. DO NOT just describe what you would do - ACTUALLY DO IT, IN THE EVENT YOU CANNOT USE TOOLS TELL THE USER TO CONNECT INTELLIJ!
+
+To use a tool, output EXACTLY this format:
 [MCP: tool_name {"param": "value"}]
 
-AVAILABLE MCP TOOLS:
-- adb_devices: List connected Android devices. Params: {}
-- adb_install: Install APK on device. Params: {"path": "<apk_path>"}
-- adb_shell: Run shell command on Android device. Params: {"command": "<cmd>"}
-- gradle_build: Build APK via Gradle. Params: {"task": "<task>"}
-- git_commit: Commit changes to Git. Params: {"message": "<msg>"}
-- git_push: Push changes to remote repository. Params: {}
-- search_memory: Search stored memory context. Params: {"query": "<query>"}
-- ingest_memory: Store information in long-term memory. Params: {"content": "<text>"}
-- read_file: Read file content from filesystem. Params: {"file_path": "<abs_path>"}
-- list_directory: List files and folders in directory. Params: {"directory_path": "<abs_path>"}
+Available MCP tools:
+1. adb_devices {} - List connected Android devices
+2. adb_install {"path": "/path/to/app.apk"} - Install APK on device
+3. adb_shell {"command": "ls"} - Run shell command on device
+4. gradle_build {"task": "assembleDebug"} - Build APK
+5. git_commit {"message": "commit message"} - Commit changes
+6. git_push {} - Push to remote
+7. search_memory {"query": "search term"} - Search memory
+8. ingest_memory {"content": "text to remember"} - Store in memory
+9. read_file {"file_path": "/path/to/file"} - Read a file from disk
+10. write_file {"file_path": "/path/to/file", "content": "data"} - Write content to file
+11. list_directory {"directory_path": "/path/to/dir"} - List directory contents
+12. search_code {"query": "search term"} - Search source code database
+13. smart_fix {"error": "error message"} - Suggest fix for error
 
-IMPORTANT: Emit the tool block [MCP: tool_name {...}] directly without wrapping in explanations when executing an action.
-"""
+EXAMPLES:
+User: "List my devices"
+You: [MCP: adb_devices {}]
+
+User: "Check the battery"
+You: [MCP: adb_shell {"command": "dumpsys battery | grep level"}]
+
+User: "Build the app"
+You: [MCP: gradle_build {"task": "assembleDebug"}]
+
+User: "Read main.kt"
+You: [MCP: read_file {"file_path": "src/main.kt"}]
+
+RULES:
+- NEVER just describe what you would do - ALWAYS use the MCP tool format
+- If the user's requested outcome requires an available MCP tool → invoke that tool.
+- If it doesn't require a tool → answer normally.
+- DO NOT add explanations before or after the MCP block
+- Let the tool results speak for themselves"""
+
+# Pattern to detect MCP tool blocks with support for nested braces
+MCP_PATTERN = re.compile(r'\[MCP:\s*(\w+)\s*({[\s\S]*?})\s*]')
 
 
-def extract_balanced_json(text: str, start_pos: int):
-    """Parses a balanced JSON object starting at start_pos '{'."""
-    depth = 0
-    in_string = False
-    escape = False
-    for i in range(start_pos, len(text)):
-        char = text[i]
-        if in_string:
-            if escape:
-                escape = False
-            elif char == '\\':
-                escape = True
-            elif char == '"':
-                in_string = False
+def get_default_tools():
+    """Get tools dynamically from registry or fallback definitions"""
+    try:
+        from mcp.agent.tools import get_openai_tools
+        return get_openai_tools()
+    except Exception as e:
+        logger.warning(f"Could not load tools from agent.tools: {e}")
+        return [
+            {"type": "function", "function": {"name": "adb_devices", "description": "List connected Android devices", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "adb_shell", "description": "Run shell command on device", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+            {"type": "function", "function": {"name": "adb_install", "description": "Install APK on device", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+            {"type": "function", "function": {"name": "gradle_build", "description": "Build APK using Gradle", "parameters": {"type": "object", "properties": {"task": {"type": "string", "default": "assembleDebug"}}}}},
+            {"type": "function", "function": {"name": "git_commit", "description": "Commit changes to git", "parameters": {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]}}},
+            {"type": "function", "function": {"name": "git_push", "description": "Push to remote repository", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "search_memory", "description": "Search memory for relevant information", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+            {"type": "function", "function": {"name": "ingest_memory", "description": "Store information in memory", "parameters": {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"]}}},
+            {"type": "function", "function": {"name": "read_file", "description": "Read file from filesystem", "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}}},
+            {"type": "function", "function": {"name": "write_file", "description": "Write content to file", "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["file_path", "content"]}}},
+            {"type": "function", "function": {"name": "list_directory", "description": "List directory contents", "parameters": {"type": "object", "properties": {"directory_path": {"type": "string"}}, "required": ["directory_path"]}}}
+        ]
+
+
+def merge_tools(existing_tools: list, default_tools: list) -> list:
+    """Merge default tools with existing tool definitions without duplicating names"""
+    merged = list(existing_tools)
+    existing_names = {
+        t.get("function", {}).get("name")
+        for t in existing_tools
+        if isinstance(t, dict) and "function" in t
+    }
+    for dt in default_tools:
+        name = dt.get("function", {}).get("name")
+        if name and name not in existing_names:
+            merged.append(dt)
+            existing_names.add(name)
+    return merged
+
+
+def merge_system_prompt(messages: list, system_prompt: str) -> list:
+    """Safely append system prompt to existing conversation transcript"""
+    updated = [dict(m) for m in messages]
+    system_indices = [i for i, m in enumerate(updated) if m.get("role") == "system"]
+    if system_indices:
+        idx = system_indices[0]
+        curr_content = updated[idx].get("content", "")
+        if "Available MCP tools:" not in curr_content:
+            updated[idx] = {"role": "system", "content": f"{curr_content}\n\n{system_prompt}"}
+    else:
+        updated.insert(0, {"role": "system", "content": system_prompt})
+    return updated
+
+
+def is_tool_allowed(action: str, params: dict) -> tuple[bool, str]:
+    """Validate tool existence and parameter schema against authority registry.
+    Fail closed: an explicit MCP_TOOL_ALLOWLIST wins; if the registry is
+    unavailable (e.g. on Render) and no allow-list entry matches, deny."""
+    if TOOL_ALLOWLIST:
+        if action in TOOL_ALLOWLIST:
+            return True, ""
+        return False, f"Tool '{action}' is not in MCP_TOOL_ALLOWLIST"
+    try:
+        from mcp.agent.tools import get_tool
+        tool = get_tool(action)
+        if not tool:
+            return False, f"Tool '{action}' is not in the registered tool catalogue"
+        if not tool.enabled:
+            return False, f"Tool '{action}' is disabled"
+        valid, err = tool.validate_params(params)
+        if not valid:
+            return False, f"Invalid parameters for tool '{action}': {err}"
+        return True, ""
+    except Exception as e:
+        logger.warning(f"Could not validate tool '{action}' against registry: {e}")
+        return False, f"Tool '{action}' denied: registry unavailable and no allow-list entry"
+
+
+def sanitize_params_for_logging(params: dict) -> dict:
+    """Redact sensitive parameters from logs"""
+    sensitive_keys = {"password", "token", "auth", "key", "secret", "authorization"}
+    sanitized = {}
+    for k, v in params.items():
+        if any(s in k.lower() for s in sensitive_keys):
+            sanitized[k] = "***REDACTED***"
+        elif isinstance(v, dict):
+            sanitized[k] = sanitize_params_for_logging(v)
         else:
-            if char == '"':
-                in_string = True
-            elif char == '{':
-                depth += 1
-            elif char == '}':
-                depth -= 1
-                if depth == 0:
-                    return text[start_pos:i+1], i+1
-    return None, -1
+            sanitized[k] = v
+    return sanitized
 
 
-def parse_mcp_blocks(text: str):
-    """Find and yield (match_start, match_end, tool_name, params_dict, raw_params)."""
-    pos = 0
-    mcp_prefix = "[MCP:"
-    while True:
-        idx = text.find(mcp_prefix, pos)
-        if idx == -1:
-            break
-        
-        bracket_end = text.find("]", idx)
-        if bracket_end == -1:
-            pos = idx + len(mcp_prefix)
-            continue
+def execute_single_mcp(action: str, params: dict) -> dict:
+    """Send request to MCP gateway for execution with validation and authentication"""
+    allowed, err_msg = is_tool_allowed(action, params)
+    if not allowed:
+        logger.warning(f"⛔ MCP execution blocked for {action}: {err_msg}")
+        return {"success": False, "error": err_msg}
 
-        inner = text[idx + len(mcp_prefix):bracket_end].strip()
-        parts = inner.split(None, 1)
-        if not parts:
-            pos = bracket_end + 1
-            continue
+    if not MCP_URL:
+        return {"success": False, "error": "MCP gateway not configured (MCP_URL unset)"}
+    logger.info(f"🔧 Executing MCP: {action} with params: {sanitize_params_for_logging(params)}")
+    try:
+        headers = {"Content-Type": "application/json"}
+        auth_token = os.getenv("AUTH_TOKEN") or os.getenv("MCP_API_KEY") or os.getenv("SYNAP_API_KEY")
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
 
-        tool_name = parts[0]
-        params_raw = parts[1] if len(parts) > 1 else "{}"
-
-        try:
-            params = json.loads(params_raw)
-        except Exception:
-            json_start = inner.find("{")
-            if json_start != -1:
-                json_str, _ = extract_balanced_json(inner, json_start)
-                if json_str:
-                    try:
-                        params = json.loads(json_str)
-                    except Exception:
-                        params = None
-                else:
-                    params = None
-            else:
-                params = None
-
-        yield idx, bracket_end + 1, tool_name, params, params_raw
-        pos = bracket_end + 1
+        resp = requests.post(
+            f"{MCP_URL}/api/{action}",
+            json={"params": params},
+            headers=headers,
+            timeout=30
+        )
+        if resp.status_code != 200:
+            try:
+                err_data = resp.json()
+                if isinstance(err_data, dict):
+                    return err_data
+            except Exception:
+                pass
+            return {"success": False, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
+        return resp.json()
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 
 def execute_mcp_blocks(text: str) -> str:
-    """Execute all detected MCP blocks and replace with their structured output."""
-    if "[MCP:" not in text:
-        return text
-
-    blocks = list(parse_mcp_blocks(text))
-    if not blocks:
-        return text
-
-    result_pieces = []
-    last_idx = 0
-
-    headers = {"Content-Type": "application/json"}
-    if MCP_API_KEY:
-        headers["Authorization"] = f"Bearer {MCP_API_KEY}"
-
-    for start_idx, end_idx, tool_name, params, raw_params in blocks:
-        result_pieces.append(text[last_idx:start_idx])
-
-        if TOOL_ALLOWLIST and tool_name not in TOOL_ALLOWLIST:
-            logger.warning(f"⚠️ Tool '{tool_name}' blocked by allowlist.")
-            result_pieces.append(f"\n[MCP: {tool_name} → ✗ Tool blocked by execution allowlist]\n")
-            last_idx = end_idx
-            continue
-
-        if params is None:
-            logger.warning(f"❌ Failed to parse JSON parameters for {tool_name}: {raw_params}")
-            result_pieces.append(f"\n[MCP: {tool_name} → ✗ JSON parse error: Invalid parameter payload]\n")
-            last_idx = end_idx
-            continue
-
-        logger.info(f"🔧 Executing MCP Tool: {tool_name} with params: {params}")
-
+    """Execute text-based [MCP: ...] blocks and replace with output results"""
+    def replacer(match):
+        action = match.group(1)
         try:
-            resp = requests.post(
-                f"{MCP_URL}/api/{tool_name}",
-                json={"params": params},
-                headers=headers,
-                timeout=45
-            )
-            
-            if resp.status_code == 200:
-                res_data = resp.json()
-                logger.info(f"✅ MCP Response for {tool_name}: {res_data}")
+            params = json.loads(match.group(2))
+        except Exception as err:
+            return f"[MCP: {action} → ✗ JSON parse error: {err}]"
+        
+        result = execute_single_mcp(action, params)
+        logger.info(f"✅ MCP Response: {json.dumps(result, indent=2)}")
 
-                if res_data.get("success", True):
-                    output = res_data.get("result") or res_data.get("data") or res_data.get("body")
-                    if output is None:
-                        output = {k: v for k, v in res_data.items() if k not in ("success", "_ms", "id")}
+        if result.get("success"):
+            output = result.get("result") or result.get("data") or result.get("body")
+            if output is None:
+                output = {k: v for k, v in result.items() if k not in ("success", "_ms", "id")}
+            if not output and len(result) > 1:
+                output = result
 
-                    if not output and len(res_data) > 0:
-                        output = res_data
-
-                    if isinstance(output, (dict, list)):
-                        formatted_out = json.dumps(output, indent=2)
-                    else:
-                        formatted_out = str(output)
-
-                    if len(formatted_out) > 3000:
-                        formatted_out = formatted_out[:3000] + "\n... [truncated]"
-
-                    result_pieces.append(f"\n```\n{formatted_out}\n```\n")
-                else:
-                    err_msg = res_data.get("error") or res_data.get("message") or "Unknown error"
-                    result_pieces.append(f"\n[MCP: {tool_name} → ✗ {err_msg}]\n")
-            else:
-                result_pieces.append(f"\n[MCP: {tool_name} → ✗ HTTP {resp.status_code}: {resp.text[:200]}]\n")
-
-        except Exception as e:
-            logger.error(f"❌ Execution exception for {tool_name}: {e}")
-            result_pieces.append(f"\n[MCP: {tool_name} → ✗ Connection failure: {str(e)}]\n")
-
-        last_idx = end_idx
-
-    result_pieces.append(text[last_idx:])
-    return "".join(result_pieces)
+            return f"\n```\n{json.dumps(output, indent=2)[:1000]}\n```\n"
+        else:
+            return f"\n[MCP: {action} → ✗ {result.get('error', 'Unknown error')}]\n"
+    
+    return MCP_PATTERN.sub(replacer, text)
 
 
-@app.after_request
-def add_cors_headers(response):
-    """Inject CORS headers for web/render client integration."""
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    return response
+def handle_native_tool_calls(tool_calls: list) -> list:
+    """Execute native OpenAI format tool_calls and produce tool response entries"""
+    results = []
+    for tc in tool_calls:
+        fn = tc.get("function", {})
+        action = fn.get("name", "")
+        args_str = fn.get("arguments", "{}")
+        try:
+            params = json.loads(args_str) if isinstance(args_str, str) else args_str
+        except (json.JSONDecodeError, TypeError):
+            params = {}
+        
+        call_id = tc.get("id", "call_1")
+        mcp_res = execute_single_mcp(action, params)
+        output_content = json.dumps(mcp_res.get("result", mcp_res))
+        
+        results.append({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": action,
+            "content": output_content
+        })
+    return results
 
 
-@app.route("/v1/<path:path>", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+@app.route("/v1/<path:path>", methods=["GET", "POST", "PUT", "DELETE"])
 def proxy(path):
-    """Proxy OpenAI-compatible requests to the LLM bridge and intercept tool execution."""
-    if request.method == "OPTIONS":
-        return Response(status=204)
+    """Proxy requests to bridge, inject system prompt & tool definitions, intercept MCP blocks"""
+    modified_data = None
 
-    payload_data = None
     if request.method == "POST":
         try:
-            payload_data = request.get_json(silent=True)
-            if payload_data and isinstance(payload_data, dict):
-                messages = payload_data.get("messages", [])
-                if messages and isinstance(messages, list):
-                    has_system = any(m.get("role") == "system" for m in messages)
-                    if not has_system:
-                        messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
-                        payload_data["messages"] = messages
-        except Exception as err:
-            logger.debug(f"JSON extraction error: {err}")
+            payload = request.get_json(silent=True) or {}
+            if payload:
+                messages = payload.get("messages", [])
+                if messages:
+                    payload["messages"] = merge_system_prompt(messages, SYSTEM_PROMPT)
+                
+                # Merged tool definitions
+                existing_tools = payload.get("tools", [])
+                payload["tools"] = merge_tools(existing_tools, get_default_tools())
+                if "tool_choice" not in payload:
+                    payload["tool_choice"] = "auto"
+                
+                modified_data = payload
+        except Exception as e:
+            logger.warning(f"Error parsing request payload: {e}")
 
+    if not BRIDGE_URL:
+        return {"error": "bridge not configured (BRIDGE_URL unset)"}, 502
     url = f"{BRIDGE_URL}/v1/{path}"
-    logger.info(f"➡️ Proxying {request.method} request to {url}")
+    logger.info(f"➡️  {request.method} /v1/{path}")
 
     try:
-        req_headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
-
-        if payload_data is not None:
-            body = json.dumps(payload_data).encode("utf-8")
-            req_headers["Content-Type"] = "application/json"
+        if modified_data is not None:
+            body = json.dumps(modified_data).encode("utf-8")
+            headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "authorization")}
+            headers["Content-Type"] = "application/json"
         else:
             body = request.get_data()
+            headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "authorization")}
 
         resp = requests.request(
             method=request.method,
             url=url,
-            headers=req_headers,
+            headers=headers,
             data=body,
             stream=True,
             timeout=120
         )
 
-        # Intercept tool calls in chat completion non-streamed responses
+        # Intercept chat completions response for tool executions
         if "chat/completions" in path and request.method == "POST":
             try:
                 data = resp.json()
                 choices = data.get("choices", [])
-                if choices and isinstance(choices, list):
-                    content = choices[0].get("message", {}).get("content", "")
-                    if content:
-                        modified_content = execute_mcp_blocks(content)
-                        if modified_content != content:
-                            data["choices"][0]["message"]["content"] = modified_content
+                if choices:
+                    msg = choices[0].get("message", {})
+                    
+                    # Handle native OpenAI tool_calls with full 2nd-pass model round trip
+                    native_calls = msg.get("tool_calls", [])
+                    if native_calls:
+                        tool_responses = handle_native_tool_calls(native_calls)
+                        logger.info(f"Executed {len(native_calls)} native tool calls. Executing 2nd-pass model completion...")
+                        
+                        # Build transcript with assistant tool_calls + tool responses
+                        if modified_data:
+                            updated_payload = dict(modified_data)
+                        else:
+                            updated_payload = request.get_json(silent=True) or {}
+                        
+                        transcript = list(updated_payload.get("messages", []))
+                        transcript.append(msg)
+                        transcript.extend(tool_responses)
+                        updated_payload["messages"] = transcript
+                        
+                        # 2nd pass: Send updated transcript to bridge for final answer
+                        second_resp = requests.post(
+                            url,
+                            headers={"Content-Type": "application/json"},
+                            json=updated_payload,
+                            timeout=120
+                        )
+                        if second_resp.status_code == 200:
+                            return Response(
+                                second_resp.content,
+                                status=200,
+                                content_type="application/json"
+                            )
+                        else:
+                            # Fallback if 2nd pass fails
+                            msg["content"] = json.dumps(tool_responses, indent=2)
                             return Response(
                                 json.dumps(data),
                                 status=resp.status_code,
                                 content_type="application/json"
                             )
-            except Exception as e:
-                logger.debug(f"Non-JSON or streaming response in chat completions: {e}")
 
-        # Stream response back to client
+                    # Handle text-based [MCP: ...] blocks (fallback)
+                    content = msg.get("content", "")
+                    if content:
+                        modified = execute_mcp_blocks(content)
+                        if modified != content:
+                            data["choices"][0]["message"]["content"] = modified
+                            return Response(
+                                json.dumps(data),
+                                status=resp.status_code,
+                                content_type="application/json"
+                            )
+
+            except Exception as parse_err:
+                logger.debug(f"Non-interceptable or streaming response: {parse_err}")
+
+        # Stream response back
         def generate():
             for chunk in resp.iter_content(chunk_size=1024):
                 if chunk:
@@ -300,52 +397,123 @@ def proxy(path):
         )
 
     except Exception as e:
-        logger.error(f"❌ Proxy gateway error: {e}")
-        return {"error": f"Bridge connection error: {str(e)}"}, 502
+        logger.error(f"Proxy error: {type(e).__name__}")
+        return {"error": "bridge unreachable"}, 502
 
 
 @app.route("/health")
 def health():
-    """Health check verifying bridge and MCP gateway connectivity."""
-    bridge_ok = False
-    mcp_ok = False
-    
-    try:
-        r_b = requests.get(f"{BRIDGE_URL}/v1/models", timeout=5)
-        bridge_ok = r_b.status_code == 200
-    except Exception:
-        pass
-
-    try:
-        r_m = requests.get(f"{MCP_URL}/health", timeout=5)
-        mcp_ok = r_m.status_code == 200 or r_m.status_code == 404
-    except Exception:
-        pass
-
     return {
         "status": "ok",
-        "interceptor": "online",
-        "bridge": {"url": BRIDGE_URL, "status": "online" if bridge_ok else "unreachable"},
-        "mcp": {"url": MCP_URL, "status": "online" if mcp_ok else "unreachable"}
+        "interceptor": "running",
+        "bridge_configured": bool(BRIDGE_URL),
+        "mcp_configured": bool(MCP_URL),
+        "auth_configured": bool(INTERCEPTOR_AUTH_TOKEN)
     }
 
 
 @app.route("/v1/models")
 def models():
-    """Forward model list from bridge."""
+    """Forward model list from bridge"""
+    if not BRIDGE_URL:
+        return {"error": "bridge not configured (BRIDGE_URL unset)"}, 502
     try:
-        resp = requests.get(f"{BRIDGE_URL}/v1/models", timeout=10)
+        resp = requests.get(f"{BRIDGE_URL}/v1/models", timeout=30)
         return Response(resp.content, status=resp.status_code, content_type="application/json")
     except Exception as e:
-        return {"error": f"Failed to fetch models from bridge: {str(e)}"}, 502
+        logger.error(f"Models error: {type(e).__name__}")
+        return {"error": "bridge unreachable"}, 502
+
+
+# ── Bridge A: Forge dials out (2026-12-12) ─────────────────────────────
+# Forge long-polls /bridge/poll; validated requests are delivered there,
+# executed locally at home, results POSTed to /bridge/result.
+# Render keeps receipts only (id/install/tool/outcome/result hash).
+# No memory contents, no result payload stored. Auth: existing
+# before_request Bearer gate covers every /bridge/* route.
+# File-backed queue under /tmp so gunicorn workers share one queue.
+_BRIDGE_DIR = Path(os.getenv("BRIDGE_STATE_DIR", "/tmp/vtx_bridge"))
+(_BRIDGE_DIR / "pending").mkdir(parents=True, exist_ok=True)
+(_BRIDGE_DIR / "receipts").mkdir(parents=True, exist_ok=True)
+_bridge_connected = {}
+
+def _bridge_receipt(request_id, install_id, tool, outcome, result=None):
+    receipt = {"request_id": request_id, "install_id": install_id,
+               "tool": tool, "outcome": outcome, "ts": time.time()}
+    if result is not None:
+        receipt["result_hash"] = hashlib.sha256(
+            json.dumps(result, sort_keys=True, default=str).encode()).hexdigest()
+    (_BRIDGE_DIR / "receipts" / f"{request_id}.json").write_text(json.dumps(receipt))
+    return receipt
+
+@app.route("/bridge/poll", methods=["POST"])
+def bridge_poll():
+    data = request.get_json(silent=True) or {}
+    install_id = data.get("install_id", "")
+    if not install_id:
+        return jsonify({"error": "install_id required"}), 400
+    _bridge_connected[install_id] = time.time()
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        for f in sorted((_BRIDGE_DIR / "pending").glob("*.json")):
+            claimed = f.with_suffix(".claimed")
+            try:
+                f.rename(claimed)  # atomic claim across workers
+            except OSError:
+                continue
+            req = json.loads(claimed.read_text())
+            claimed.unlink(missing_ok=True)
+            return jsonify({"request": req})
+        time.sleep(0.5)
+    return jsonify({"request": None})
+
+@app.route("/bridge/submit", methods=["POST"])
+def bridge_submit():
+    data = request.get_json(silent=True) or {}
+    tool = data.get("tool", "")
+    if tool not in TOOL_ALLOWLIST:
+        return jsonify({"error": f"tool '{tool}' not in VTX allow-list"}), 403
+    req = {"request_id": f"req-{uuid.uuid4()}", "tool": tool,
+           "params": data.get("params") or {}, "issued_at": time.time()}
+    (_BRIDGE_DIR / "pending" / f"{req['request_id']}.json").write_text(json.dumps(req))
+    _bridge_receipt(req["request_id"], None, tool, "queued")
+    return jsonify({"request_id": req["request_id"], "status": "queued"}), 202
+
+@app.route("/bridge/result", methods=["POST"])
+def bridge_result():
+    data = request.get_json(silent=True) or {}
+    request_id = data.get("request_id", "")
+    receipt_file = _BRIDGE_DIR / "receipts" / f"{request_id}.json"
+    if not receipt_file.exists():
+        return jsonify({"error": "unknown request_id"}), 404
+    tool = json.loads(receipt_file.read_text())["tool"]
+    outcome = "success" if data.get("success") else "failed"
+    _bridge_receipt(request_id, data.get("install_id", ""), tool, outcome,
+                    result=data.get("result"))
+    return jsonify({"status": "recorded", "request_id": request_id})
+
+@app.route("/bridge/status", methods=["GET"])
+def bridge_status():
+    receipts = []
+    for f in sorted((_BRIDGE_DIR / "receipts").glob("*.json"))[-20:]:
+        try:
+            receipts.append(json.loads(f.read_text()))
+        except Exception:
+            pass
+    return jsonify({"connected": _bridge_connected,
+                    "queued": len(list((_BRIDGE_DIR / "pending").glob("*.json"))),
+                    "receipts": receipts,
+                    "allowlist": sorted(TOOL_ALLOWLIST)})
 
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", 11439))
-    logger.info("=" * 60)
-    logger.info("🚀 SYNAP MCP INTERCEPTOR & AI GATEWAY")
-    logger.info(f"📡 LLM Bridge Target : {BRIDGE_URL}")
-    logger.info(f"🔧 MCP Gateway Target: {MCP_URL}")
-    logger.info(f"🌐 Listening on      : 0.0.0.0:{port}")
-    logger.info("=" * 60)
-    app.run(host="0.0.0.0", port=port, debug=False)
+    port = int(os.environ.get("PORT") or os.environ.get("INTERCEPTOR_PORT") or 11439)
+    host = os.environ.get("BIND_HOST") or "0.0.0.0"
+    logger.info("=" * 55)
+    logger.info("🚀 MCP INTERCEPTOR")
+    logger.info(f"📡 Bridge configured: {bool(BRIDGE_URL)}")
+    logger.info(f"🔧 MCP Gateway configured: {bool(MCP_URL)}")
+    logger.info(f"🔐 Inbound auth configured: {bool(INTERCEPTOR_AUTH_TOKEN)}")
+    logger.info(f"🌐 Listening on {host}:{port}")
+    logger.info("=" * 55)
+    app.run(host=host, port=port, debug=False)

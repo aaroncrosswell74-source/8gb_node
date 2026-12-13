@@ -1,0 +1,4 @@
+# Netlify proof-of-concept: welcome page ONLY. Not the full flow.
+[build]
+  publish = "welcome"
+  command = "echo 'static welcome page, no build step'"
