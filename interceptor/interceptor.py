@@ -39,6 +39,14 @@ INTERCEPTOR_AUTH_TOKEN = os.getenv("INTERCEPTOR_AUTH_TOKEN") or ""
 # Optional explicit tool allow-list (comma-separated). When set, only these
 # MCP actions may execute, regardless of registry availability.
 TOOL_ALLOWLIST = {t.strip() for t in os.getenv("MCP_TOOL_ALLOWLIST", "").split(",") if t.strip()}
+DEFAULT_ALLOWED_TOOLS = {
+    "adb_devices", "adb_install", "adb_shell", "gradle_build",
+    "git_commit", "git_push", "search_memory", "ingest_memory",
+    "read_file", "write_file", "list_directory", "search_code", "smart_fix"
+}
+
+def get_effective_allowlist() -> set:
+    return TOOL_ALLOWLIST if TOOL_ALLOWLIST else DEFAULT_ALLOWED_TOOLS
 
 
 @app.before_request
@@ -153,27 +161,21 @@ def merge_system_prompt(messages: list, system_prompt: str) -> list:
 
 
 def is_tool_allowed(action: str, params: dict) -> tuple[bool, str]:
-    """Validate tool existence and parameter schema against authority registry.
-    Fail closed: an explicit MCP_TOOL_ALLOWLIST wins; if the registry is
-    unavailable (e.g. on Render) and no allow-list entry matches, deny."""
-    if TOOL_ALLOWLIST:
-        if action in TOOL_ALLOWLIST:
-            return True, ""
-        return False, f"Tool '{action}' is not in MCP_TOOL_ALLOWLIST"
+    """Validate tool existence and parameter schema against effective allowlist."""
+    effective = get_effective_allowlist()
+    if action in effective:
+        return True, ""
     try:
         from mcp.agent.tools import get_tool
         tool = get_tool(action)
-        if not tool:
-            return False, f"Tool '{action}' is not in the registered tool catalogue"
-        if not tool.enabled:
-            return False, f"Tool '{action}' is disabled"
-        valid, err = tool.validate_params(params)
-        if not valid:
-            return False, f"Invalid parameters for tool '{action}': {err}"
-        return True, ""
+        if tool and tool.enabled:
+            valid, err = tool.validate_params(params)
+            if not valid:
+                return False, f"Invalid parameters for tool '{action}': {err}"
+            return True, ""
     except Exception as e:
-        logger.warning(f"Could not validate tool '{action}' against registry: {e}")
-        return False, f"Tool '{action}' denied: registry unavailable and no allow-list entry"
+        logger.debug(f"Tool registry lookup exception for '{action}': {e}")
+    return False, f"Tool '{action}' is not in allowed tools list"
 
 
 def sanitize_params_for_logging(params: dict) -> dict:
@@ -471,7 +473,8 @@ def bridge_poll():
 def bridge_submit():
     data = request.get_json(silent=True) or {}
     tool = data.get("tool", "")
-    if tool not in TOOL_ALLOWLIST:
+    effective = get_effective_allowlist()
+    if tool not in effective:
         return jsonify({"error": f"tool '{tool}' not in VTX allow-list"}), 403
     req = {"request_id": f"req-{uuid.uuid4()}", "tool": tool,
            "params": data.get("params") or {}, "issued_at": time.time()}
@@ -503,7 +506,7 @@ def bridge_status():
     return jsonify({"connected": _bridge_connected,
                     "queued": len(list((_BRIDGE_DIR / "pending").glob("*.json"))),
                     "receipts": receipts,
-                    "allowlist": sorted(TOOL_ALLOWLIST)})
+                    "allowlist": sorted(get_effective_allowlist())})
 
 
 if __name__ == "__main__":
