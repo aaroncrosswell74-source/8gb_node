@@ -1,0 +1,21 @@
+# Render proof-of-concept: interceptor only. No frontend on Render;
+# the welcome page ships on Netlify (see netlify.toml).
+services:
+  - type: web
+    name: synap-interceptor
+    runtime: python
+    rootDir: interceptor
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn interceptor:app --bind 0.0.0.0:$PORT --timeout 150 --workers 2 --threads 4
+    healthCheckPath: /health
+    envVars:
+      - key: INTERCEPTOR_AUTH_TOKEN
+        generateValue: true
+      - key: BRIDGE_URL
+        sync: false
+      - key: MCP_URL
+        sync: false
+      - key: MCP_API_KEY
+        sync: false
+      - key: MCP_TOOL_ALLOWLIST
+        sync: false
